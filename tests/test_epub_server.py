@@ -2785,6 +2785,59 @@ class ReviewFindingsTests(TempDirCase):
         finally:
             srv.close()
 
+    # 4. a page's ETag must tell two books apart (their nav bars differ)
+
+    def test_same_chapter_bytes_in_two_books_get_different_etags(self):
+        shared = (
+            b'<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml">'
+            b'<head><title>Cover</title></head><body><p>Cover</p></body></html>'
+        )
+        books = {}
+        for name, extra in (('a', 1), ('b', 3)):
+            files = main_epub_files()
+            for i in range(extra):
+                files[f'OEBPS/extra{name}{i}.xhtml'] = shared.replace(b'Cover', b'X%d' % i)
+            files['OEBPS/shared.xhtml'] = shared
+            opf = files['OEBPS/content.opf']
+            opf = opf.decode() if isinstance(opf, bytes) else opf
+            items = ''.join(
+                f'<item id="x{i}" href="{n}" media-type="application/xhtml+xml"/>'
+                for i, n in enumerate(
+                    ['shared.xhtml'] + [f'extra{name}{i}.xhtml' for i in range(extra)]
+                )
+            )
+            refs = ''.join(
+                f'<itemref idref="x{i}"/>' for i in range(extra + 1)
+            )
+            opf = opf.replace('</manifest>', items + '</manifest>').replace(
+                '</spine>', refs + '</spine>'
+            )
+            files['OEBPS/content.opf'] = opf
+            book, _ = load_book(write_epub(self.tmp / f'etag_{name}.epub', files))
+            books[name] = Running(
+                quiet_handler(es.ReaderHandler, book=book, csp=es.build_csp())
+            )
+        try:
+            ra = books['a'].get('/book/OEBPS/shared.xhtml')
+            rb = books['b'].get('/book/OEBPS/shared.xhtml')
+            self.assertEqual(ra.status, 200)
+            self.assertEqual(rb.status, 200)
+            self.assertNotEqual(ra.headers['etag'], rb.headers['etag'])
+            # a browser that kept book A's copy must be sent book B's page, not a 304
+            again = books['b'].get(
+                '/book/OEBPS/shared.xhtml', headers={'If-None-Match': ra.headers['etag']}
+            )
+            self.assertEqual(again.status, 200)
+            self.assertNotEqual(ra.body, rb.body)
+            # within one book the ETag is stable, so ordinary revalidation still gives a 304
+            same = books['a'].get(
+                '/book/OEBPS/shared.xhtml', headers={'If-None-Match': ra.headers['etag']}
+            )
+            self.assertEqual(same.status, 304)
+        finally:
+            for srv in books.values():
+                srv.close()
+
     def test_request_for_a_missing_name_that_is_not_utf8_is_a_404(self):
         book, _ = load_book(write_epub(self.tmp / 'odd404.epub', main_epub_files()))
         srv = Running(quiet_handler(es.ReaderHandler, book=book, csp=es.build_csp()))

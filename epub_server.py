@@ -633,6 +633,11 @@ class Book:
         self._titles = {}  # chapter path -> title, filled in on demand by title_for()
         # Precompute once: make_nav_bar used to re-canonicalize the whole spine on every chapter.
         self._spine_keys = [self._key(p) for p in self.spine]
+        # What a served page depends on besides its own bytes: the nav bar shows where the
+        # chapter sits in this book's spine. Part of the ETag of every page, so a browser that
+        # kept a page of one book is never told it is still good for a different book.
+        spine_text = '\0'.join(self._spine_keys).encode('utf-8', 'replace')
+        self.page_token = hashlib.sha1(spine_text).hexdigest()[:10]
         try:
             self.toc = self._build_toc()
         except Exception as exc:
@@ -1555,7 +1560,11 @@ class ReaderHandler(BaseHTTPRequestHandler):
 
     def _send_buffered(self, epub_path, lower, is_text, raw):
         digest = hashlib.sha1(raw).hexdigest()[:20]
-        etag = f'"{ETAG_SALT}-{digest}"'
+        # A page carries this book's nav bar, so its ETag must tell books apart. A stylesheet
+        # or font is the same bytes whichever book it is in, and keeps the plain form.
+        is_page = lower.endswith(TEXT_DOC_EXTS)
+        token = f'{self.book.page_token}-' if is_page else ''
+        etag = f'"{ETAG_SALT}-{token}{digest}"'
         if self._not_modified(etag):
             self._send_not_modified(etag)
             return
