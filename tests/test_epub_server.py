@@ -15,11 +15,13 @@ import re
 import posixpath
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import tracemalloc
 import unicodedata
 import unittest
 import zipfile
@@ -2654,6 +2656,77 @@ class HardeningTests(TempDirCase):
         # deliberately stricter than the book pages (which use same-origin so that a failed
         # request can name the page that asked for it): nothing here logs referrers
         self.assertEqual(page.headers.get('referrer-policy'), 'no-referrer')
+
+
+class ReviewFindingsTests(TempDirCase):
+    """Regression tests for problems found in a code review, most serious first."""
+
+    @staticmethod
+    def _zip_with_understated_size(path, megabytes):
+        """A zip whose one entry is `megabytes` MB of zeros (it deflates to almost nothing)
+        but whose directory entry claims the entry is only 100 bytes long."""
+        with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED) as z:
+            with z.open('bomb.xhtml', 'w') as f:
+                for _ in range(megabytes):
+                    f.write(b'\0' * (1 << 20))
+        raw = bytearray(Path(path).read_bytes())
+        struct.pack_into('<I', raw, raw.find(b'PK\x01\x02') + 24, 100)  # directory: file_size
+        Path(path).write_bytes(bytes(raw))
+
+    # 1. the in-memory cap must hold even when the zip directory lies about sizes
+
+    def test_zip_read_cap_holds_when_the_directory_understates_the_size(self):
+        path = self.tmp / 'understated.zip'
+        self._zip_with_understated_size(path, 24)
+        src = es.ZipSource(path)
+        with mock.patch.object(es, 'MAX_INMEMORY_BYTES', 1 << 20):
+            tracemalloc.start()
+            try:
+                with self.assertRaises((es.ResourceTooLargeError, zipfile.BadZipFile)):
+                    src.read('bomb.xhtml')
+                peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+        # 24 MB would be inflated before the check if the cap were not enforced while reading
+        self.assertLess(peak, 8 << 20)
+
+    def test_zip_entry_over_the_cap_is_refused_and_one_at_the_cap_is_not(self):
+        path = self.tmp / 'overcap.zip'
+        with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED) as z:
+            z.writestr('big.bin', b'\0' * (2 << 20))
+        with mock.patch.object(es, 'MAX_INMEMORY_BYTES', 1 << 20):
+            with self.assertRaises(es.ResourceTooLargeError):
+                es.ZipSource(path).read('big.bin')
+        with mock.patch.object(es, 'MAX_INMEMORY_BYTES', 2 << 20):
+            self.assertEqual(len(es.ZipSource(path).read('big.bin')), 2 << 20)
+
+    # 2. the well-formedness check must not build an element tree
+
+    def test_wellformedness_check_does_not_build_a_tree(self):
+        doc = (
+            '<html xmlns="http://www.w3.org/1999/xhtml"><body>'
+            + '<a/>' * 1_000_000
+            + '</body></html>'
+        )
+        tracemalloc.start()
+        try:
+            self.assertTrue(es.is_wellformed_xhtml(doc))
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        # a tree of a million elements takes about 100 MB; the 4 MB text and its copy do not
+        self.assertLess(peak, 32 << 20)
+
+    def test_wellformedness_check_still_tells_documents_apart(self):
+        ns = 'xmlns="http://www.w3.org/1999/xhtml"'
+        self.assertTrue(es.is_wellformed_xhtml(f'<html {ns}><body><p>x</p></body></html>'))
+        self.assertFalse(es.is_wellformed_xhtml('<html><body><p>x</p></body></html>'))
+        self.assertFalse(es.is_wellformed_xhtml(f'<html {ns}><body><p>x</body></html>'))
+        self.assertFalse(es.is_wellformed_xhtml(''))
+        self.assertFalse(es.is_wellformed_xhtml('<svg xmlns="http://www.w3.org/2000/svg"/>'))
+        self.assertFalse(
+            es.is_wellformed_xhtml(f'<!DOCTYPE a [<!ENTITY x "y">]><html {ns}>&x;</html>')
+        )
 
 
 class CommandLineTests(TempDirCase):

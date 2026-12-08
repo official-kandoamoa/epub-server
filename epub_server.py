@@ -245,14 +245,22 @@ class ZipSource:
         return UnsupportedContentError(name, 'password-protected zip entry')
 
     def read(self, name):
-        """The whole entry as bytes (refuses entries bigger than MAX_INMEMORY_BYTES)."""
+        """The whole entry as bytes (refuses entries bigger than MAX_INMEMORY_BYTES).
+
+        The size recorded in the zip's directory is only a first, cheap check: a hostile
+        file can understate it. ZipFile.read() would still inflate the entry's real size
+        in one go, so the entry is read through a bounded read instead, which can never
+        produce more than the cap (plus one byte, to notice an entry that is over it)."""
         with self._lock:
             info = self._resolve(name)
             _check_size(name, info.file_size)
             try:
-                return self._zf.read(info)
+                with self._zf.open(info) as f:
+                    data = f.read(MAX_INMEMORY_BYTES + 1)
             except (NotImplementedError, RuntimeError) as exc:  # RuntimeError: encrypted
                 raise self._unsupported(name, exc) from exc
+        _check_size(name, len(data))
+        return data
 
     def open(self, name):
         """Open an entry for streaming: (file object, size, validator).
@@ -1264,6 +1272,31 @@ def numeric_entities(text):
     return ''.join(out)
 
 
+class _RootTagProbe:
+    """An XMLParser target that remembers only the first element's tag.
+
+    Checking a chapter for well-formedness needs no element tree. Building one anyway
+    costs roughly 100 bytes per element, so a hostile chapter made of millions of tiny
+    elements (which compresses to almost nothing in the zip) used to need hundreds of
+    megabytes just to be checked."""
+
+    def __init__(self):
+        self.root_tag = None
+
+    def start(self, tag, attrib):
+        if self.root_tag is None:
+            self.root_tag = tag
+
+    def end(self, tag):
+        pass
+
+    def data(self, data):
+        pass
+
+    def close(self):
+        return self.root_tag
+
+
 def is_wellformed_xhtml(text):
     """True if `text` parses as XML *and* its root is an XHTML <html>.
 
@@ -1276,13 +1309,13 @@ def is_wellformed_xhtml(text):
     entities don't cause a false "not well-formed"."""
     if _has_entity_declaration(text):
         return False
-    parser = ET.XMLParser()
+    parser = ET.XMLParser(target=_RootTagProbe())
     try:
         parser.feed(text.encode('utf-8'))
-        root = parser.close()
+        root_tag = parser.close()
     except (ET.ParseError, ValueError):
         return False
-    return root.tag == f'{{{XHTML_NS_URI}}}html'
+    return root_tag == f'{{{XHTML_NS_URI}}}html'
 
 
 def render_chapter(book, epub_path, raw):
