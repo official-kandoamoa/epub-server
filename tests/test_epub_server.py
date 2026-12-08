@@ -2728,6 +2728,72 @@ class ReviewFindingsTests(TempDirCase):
             es.is_wellformed_xhtml(f'<!DOCTYPE a [<!ENTITY x "y">]><html {ns}>&x;</html>')
         )
 
+    # 3. file names that are not valid UTF-8 (Latin-1 names from old archives, say)
+
+    def _write_odd_name(self, folder, raw_name, data):
+        if os.name == 'nt':
+            self.skipTest('file names are not raw bytes on Windows')
+        try:
+            with open(os.path.join(os.fsencode(str(folder)), raw_name), 'wb') as f:
+                f.write(data)
+        except (OSError, ValueError):
+            self.skipTest('this file system does not allow file names that are not UTF-8')
+
+    def test_display_text_replaces_what_cannot_be_encoded(self):
+        self.assertEqual(es.display_text('caf\udce9'), 'caf�')
+        self.assertEqual(es.display_text('plain é中'), 'plain é中')
+        self.assertEqual(es.display_text('x\ud800y'), 'x?y')
+
+    def test_pdf_library_survives_a_file_name_that_is_not_utf8(self):
+        folder = self.tmp / 'oddpdfs'
+        folder.mkdir()
+        self._write_odd_name(folder, b'plain.pdf', b'%PDF-1.4\n%%EOF')
+        self._write_odd_name(folder, b'caf\xe9.pdf', b'%PDF-1.4\n%%EOF')
+        library = es.PdfLibrary(folder)
+        srv = Running(quiet_handler(es.PdfHandler, library=library))
+        try:
+            page = srv.get('/')
+            self.assertEqual(page.status, 200)
+            text = page.body.decode()
+            self.assertIn('plain.pdf', text)
+            self.assertIn('caf�.pdf', text)
+            entries = library.scan()
+            self.assertEqual(len(entries), 2)
+            for entry in entries:
+                self.assertEqual(srv.get('/view/' + entry.id).status, 200, entry.name)
+                self.assertEqual(srv.get('/dl/' + entry.id).status, 200, entry.name)
+        finally:
+            srv.close()
+
+    def test_loose_pages_with_a_file_name_that_is_not_utf8_are_listed_and_served(self):
+        folder = self.tmp / 'oddloose'
+        folder.mkdir()
+        page = b'<html><head><title></title></head><body>hello</body></html>'
+        self._write_odd_name(folder, b'a.html', page)
+        self._write_odd_name(folder, b'caf\xe9.html', page)
+        book, _ = load_book(folder)
+        srv = Running(quiet_handler(es.ReaderHandler, book=book, csp=es.build_csp()))
+        try:
+            index = srv.get('/')
+            self.assertEqual(index.status, 200)
+            hrefs = re.findall(r'href="(/book/[^"]+)"', index.body.decode())
+            self.assertIn('/book/caf%E9.html', hrefs)
+            for href in hrefs:
+                resp = srv.get(href)
+                self.assertEqual(resp.status, 200, href)
+                self.assertIn(b'hello', resp.body)
+        finally:
+            srv.close()
+
+    def test_request_for_a_missing_name_that_is_not_utf8_is_a_404(self):
+        book, _ = load_book(write_epub(self.tmp / 'odd404.epub', main_epub_files()))
+        srv = Running(quiet_handler(es.ReaderHandler, book=book, csp=es.build_csp()))
+        try:
+            for path in ('/book/%FF', '/book/OEBPS/caf%E9.xhtml', '/%FF'):
+                self.assertEqual(srv.get(path).status, 404, path)
+        finally:
+            srv.close()
+
 
 class CommandLineTests(TempDirCase):
     @classmethod

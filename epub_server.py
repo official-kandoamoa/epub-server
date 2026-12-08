@@ -436,6 +436,16 @@ def sniff_text(raw):
     return raw.decode('latin-1')
 
 
+def display_text(text):
+    """`text` made safe to put in a page: a file name whose bytes are not valid UTF-8 is read
+    by Python as lone surrogate characters, which cannot be encoded into a response; they are
+    shown as U+FFFD (the replacement character) instead."""
+    try:
+        return text.encode('utf-8', 'surrogateescape').decode('utf-8', 'replace')
+    except UnicodeEncodeError:  # a lone surrogate that did not come from an undecodable byte
+        return text.encode('utf-8', 'replace').decode('utf-8')
+
+
 def resolve_href(href, base_dir):
     href = unquote(href).replace('\\', '/')
     path_part, _, frag = href.partition('#')
@@ -729,7 +739,7 @@ class Book:
                 'not a valid EPUB'
             )
         warn(f'{self._opf_problem}; listing the {len(pages)} HTML page(s) by name instead')
-        self.title = getattr(self.source, 'label', '') or 'Untitled'
+        self.title = display_text(getattr(self.source, 'label', '')) or 'Untitled'
         self.authors, self.language, self.identifier = [], None, None
         self.manifest, self.spine, self._toc_ref, self._cover_candidate = {}, pages, None, None
 
@@ -963,7 +973,7 @@ class Book:
         cached = self._titles.get(path)
         if cached is not None:
             return cached
-        title = posixpath.splitext(posixpath.basename(path))[0]
+        title = display_text(posixpath.splitext(posixpath.basename(path))[0])
         if text is None:
             try:
                 text = sniff_text(self.read_resource(path))
@@ -992,7 +1002,9 @@ class Book:
         return title
 
     def resolve(self, url_path):
-        return posixpath.normpath(unquote(url_path).lstrip('/'))
+        # surrogateescape: a file name that is not valid UTF-8 is linked as %E9 and so on;
+        # read back the same way it is the name the file system knows the file by.
+        return posixpath.normpath(unquote(url_path, errors='surrogateescape').lstrip('/'))
 
 
 NAV_CSS = (
@@ -1023,7 +1035,7 @@ INDEX_CSS = (
 
 
 def make_link(path, fragment=''):
-    url = f'/book/{quote(path)}'
+    url = f'/book/{quote(path, errors="surrogateescape")}'
     return url + ('#' + html.escape(fragment, quote=True) if fragment else '')
 
 
@@ -1523,13 +1535,18 @@ class ReaderHandler(BaseHTTPRequestHandler):
             self._send(403, DRM_MESSAGE, 'text/plain; charset=utf-8')
             return
         except (KeyError, FileNotFoundError):
-            self._send(404, f'Not found in EPUB: {epub_path}'.encode(), 'text/plain; charset=utf-8')
+            message = display_text(f'Not found in EPUB: {epub_path}')
+            self._send(404, message.encode(), 'text/plain; charset=utf-8')
             return
         except ResourceTooLargeError as exc:
-            self._send(413, f'Too large to show: {exc}'.encode(), 'text/plain; charset=utf-8')
+            self._send(
+                413, display_text(f'Too large to show: {exc}').encode(), 'text/plain; charset=utf-8'
+            )
             return
         except UnsupportedContentError as exc:
-            self._send(415, f'Cannot be shown: {exc}'.encode(), 'text/plain; charset=utf-8')
+            self._send(
+                415, display_text(f'Cannot be shown: {exc}').encode(), 'text/plain; charset=utf-8'
+            )
             return
         if buffered:
             self._send_buffered(epub_path, lower, is_text, fetched)
@@ -2061,7 +2078,10 @@ class PdfLibrary:
                     continue
                 rel = p.relative_to(base).as_posix()
                 entry_id = hashlib.sha1(rel.encode('utf-8', 'surrogateescape')).hexdigest()[:12]
-                entries.append(PdfEntry(entry_id, p, rel, p.stem, st.st_size))
+                # `rel` stays as is for the id; what is shown is made safe for a page.
+                entries.append(
+                    PdfEntry(entry_id, p, display_text(rel), display_text(p.stem), st.st_size)
+                )
             self._by_id = {e.id: e for e in entries}
             return entries
 
