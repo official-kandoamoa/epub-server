@@ -323,6 +323,10 @@ class DirSource:
                 p = (self._root / candidate).resolve()
                 if self._root != p and self._root not in p.parents:
                     continue  # path escaped the root - never follow it
+                # A symlink can lead into a hidden folder under a name that is not hidden
+                # ("visible" -> ".git"); judge the place the file really is, too.
+                if any(part.startswith('.') for part in p.relative_to(self._root).parts):
+                    continue
                 st = p.stat()
                 if stat.S_ISREG(st.st_mode):
                     return p, st

@@ -2838,6 +2838,48 @@ class ReviewFindingsTests(TempDirCase):
             for srv in books.values():
                 srv.close()
 
+    # 5. a symlink must not lead into a hidden folder
+
+    def test_symlink_to_a_hidden_folder_is_not_served(self):
+        folder = self.tmp / 'hiddenlink'
+        for name, data in main_epub_files().items():
+            target = folder / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+        (folder / '.hidden').mkdir()
+        (folder / '.hidden' / 'x.txt').write_text('HIDDEN-FILE')
+        (folder / '.hidden' / 'y.xhtml').write_text('HIDDEN-PAGE')
+        try:
+            os.symlink(folder / '.hidden', folder / 'visible')
+            os.symlink(folder / '.hidden' / 'x.txt', folder / 'plain.txt')
+        except (OSError, NotImplementedError):
+            self.skipTest('symbolic links are not available here')
+        book, _ = load_book(folder)
+        srv = Running(quiet_handler(es.ReaderHandler, book=book, csp=es.build_csp()))
+        try:
+            for path in ('/book/visible/x.txt', '/book/visible/y.xhtml', '/book/plain.txt'):
+                resp = srv.get(path)
+                self.assertEqual(resp.status, 404, path)
+                self.assertNotIn(b'HIDDEN', resp.body)
+            self.assertEqual(srv.get('/book/OEBPS/c1.xhtml').status, 200)
+        finally:
+            srv.close()
+        names = es.DirSource(folder).list_names()
+        self.assertFalse([n for n in names if n.startswith('visible') or n == 'plain.txt'])
+
+    def test_symlink_to_a_normal_file_inside_the_book_still_works(self):
+        folder = self.tmp / 'goodlink'
+        for name, data in main_epub_files().items():
+            target = folder / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+        try:
+            os.symlink(folder / 'OEBPS' / 'c1.xhtml', folder / 'OEBPS' / 'alias.xhtml')
+        except (OSError, NotImplementedError):
+            self.skipTest('symbolic links are not available here')
+        src = es.DirSource(folder)
+        self.assertTrue(src.exists('OEBPS/alias.xhtml'))
+
     def test_request_for_a_missing_name_that_is_not_utf8_is_a_404(self):
         book, _ = load_book(write_epub(self.tmp / 'odd404.epub', main_epub_files()))
         srv = Running(quiet_handler(es.ReaderHandler, book=book, csp=es.build_csp()))
