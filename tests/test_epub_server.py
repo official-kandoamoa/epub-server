@@ -2363,10 +2363,11 @@ class ReviewFollowUpTests(TempDirCase):
             ['a/p1.html', 'p1.html', 'P2.html', 'p10.html'],
         )
 
-    def test_folder_with_pdfs_and_an_opf_is_still_an_epub(self):
+    def test_folder_with_pdfs_an_opf_and_pages_is_still_an_epub(self):
         folder = self.tmp / 'mixed'
         (folder / 'OEBPS').mkdir(parents=True)
         (folder / 'OEBPS' / 'content.opf').write_text('x')
+        (folder / 'OEBPS' / 'c1.xhtml').write_text('<html></html>')
         (folder / 'a.pdf').write_bytes(b'%PDF-1.4 x')
         self.assertEqual(es.detect_mode(folder), 'epub')
 
@@ -2879,6 +2880,59 @@ class ReviewFindingsTests(TempDirCase):
             self.skipTest('symbolic links are not available here')
         src = es.DirSource(folder)
         self.assertTrue(src.exists('OEBPS/alias.xhtml'))
+
+    # 7. a folder of PDFs is a library even when .opf files sit beside them (Calibre)
+
+    OPF_ONLY = (
+        '<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0">'
+        '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>X</dc:title></metadata>'
+        '</package>'
+    )
+
+    def _folder(self, name, files):
+        folder = self.tmp / name
+        for rel, data in files.items():
+            target = folder / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data if isinstance(data, bytes) else data.encode())
+        return folder
+
+    def test_calibre_style_folder_of_pdfs_with_opf_files_is_a_pdf_library(self):
+        pdf = b'%PDF-1.4\n%%EOF'
+        folder = self._folder(
+            'calibre',
+            {
+                'Author/Book (1)/book.pdf': pdf,
+                'Author/Book (1)/metadata.opf': self.OPF_ONLY,
+                'Author/Book (1)/cover.jpg': b'\xff\xd8\xff',
+            },
+        )
+        self.assertEqual(es.detect_mode(folder), 'pdf')
+
+    def test_folder_with_opf_pdf_and_pages_is_still_a_book(self):
+        pdf = b'%PDF-1.4\n%%EOF'
+        folder = self._folder(
+            'book_no_container',
+            {
+                'OEBPS/content.opf': self.OPF_ONLY,
+                'OEBPS/c1.xhtml': '<html xmlns="http://www.w3.org/1999/xhtml"><body>x</body></html>',
+                'handout.pdf': pdf,
+            },
+        )
+        self.assertEqual(es.detect_mode(folder), 'epub')
+
+    def test_pdfs_with_pages_but_no_opf_stay_a_pdf_library(self):
+        pdf = b'%PDF-1.4\n%%EOF'
+        folder = self._folder('pdfs_and_html', {'a.pdf': pdf, 'index.html': '<html></html>'})
+        self.assertEqual(es.detect_mode(folder), 'pdf')
+
+    def test_pages_in_hidden_folders_do_not_make_a_pdf_library_a_book(self):
+        pdf = b'%PDF-1.4\n%%EOF'
+        folder = self._folder(
+            'hidden_pages',
+            {'a.pdf': pdf, 'm.opf': self.OPF_ONLY, '.cache/old.html': '<html></html>'},
+        )
+        self.assertEqual(es.detect_mode(folder), 'pdf')
 
     # 6. ids that do not exist must not make the server walk the folder every time
 

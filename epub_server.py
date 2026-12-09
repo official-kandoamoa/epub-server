@@ -2326,15 +2326,29 @@ def foreign_format(path):
     return None
 
 
+def _folder_has_pages(path):
+    """Whether the folder holds a .html/.htm/.xhtml page (outside hidden folders)."""
+    for _dirpath, dirnames, filenames in os.walk(path):
+        dirnames[:] = [d for d in dirnames if not d.startswith('.')]
+        if any(f.lower().endswith(TEXT_DOC_EXTS) and not f.startswith('.') for f in filenames):
+            return True
+    return False
+
+
 def detect_mode(path):
-    """'pdf' for a PDF file or a folder of PDFs, otherwise 'epub'."""
+    """'pdf' for a PDF file or a folder of PDFs, otherwise 'epub'.
+
+    A folder with META-INF/container.xml is an extracted book. Without one, a folder that
+    holds PDFs is a PDF library - unless it also has an .opf package file *and* web pages,
+    which looks like a book whose container.xml has gone missing. An .opf alone does not
+    decide it: Calibre keeps a metadata.opf beside every book in its library, PDFs included."""
     if path.is_file():
         return 'pdf' if is_pdf_file(path) else 'epub'
     if (
         path.is_dir()
         and not (path / 'META-INF' / 'container.xml').is_file()
-        and not DirSource(path).find_opf_names()
         and PdfLibrary(path).scan()
+        and not (DirSource(path).find_opf_names() and _folder_has_pages(path))
     ):
         return 'pdf'
     return 'epub'

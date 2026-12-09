@@ -284,7 +284,11 @@ How the path is interpreted:
   are only recognised when you pass them as the path itself).
 - A folder is treated as an extracted epub if it contains
   `META-INF/container.xml`; otherwise, if it contains any PDFs, it's treated as
-  a PDF library.
+  a PDF library. The one exception is a folder that has an `.opf` package file
+  *and* `.html`/`.xhtml` pages as well as PDFs: that looks like a book whose
+  `container.xml` has gone missing, so it is served as a book. (An `.opf` file
+  on its own doesn't count: Calibre keeps a `metadata.opf` beside every book in
+  its library, PDFs included, and such a library is still a PDF library.)
 
 Pages: `/` is the library (or the viewer, when you pointed at one file),
 `/view/<id>` is a viewer, `/pdf/<id>` is the raw PDF shown inline, and
