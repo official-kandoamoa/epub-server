@@ -15,11 +15,13 @@ import re
 import posixpath
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import tracemalloc
 import unicodedata
 import unittest
 import zipfile
@@ -2361,10 +2363,11 @@ class ReviewFollowUpTests(TempDirCase):
             ['a/p1.html', 'p1.html', 'P2.html', 'p10.html'],
         )
 
-    def test_folder_with_pdfs_and_an_opf_is_still_an_epub(self):
+    def test_folder_with_pdfs_an_opf_and_pages_is_still_an_epub(self):
         folder = self.tmp / 'mixed'
         (folder / 'OEBPS').mkdir(parents=True)
         (folder / 'OEBPS' / 'content.opf').write_text('x')
+        (folder / 'OEBPS' / 'c1.xhtml').write_text('<html></html>')
         (folder / 'a.pdf').write_bytes(b'%PDF-1.4 x')
         self.assertEqual(es.detect_mode(folder), 'epub')
 
@@ -2654,6 +2657,419 @@ class HardeningTests(TempDirCase):
         # deliberately stricter than the book pages (which use same-origin so that a failed
         # request can name the page that asked for it): nothing here logs referrers
         self.assertEqual(page.headers.get('referrer-policy'), 'no-referrer')
+
+
+class ReviewFindingsTests(TempDirCase):
+    """Regression tests for problems found in a code review, most serious first."""
+
+    @staticmethod
+    def _zip_with_understated_size(path, megabytes):
+        """A zip whose one entry is `megabytes` MB of zeros (it deflates to almost nothing)
+        but whose directory entry claims the entry is only 100 bytes long."""
+        with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED) as z:
+            with z.open('bomb.xhtml', 'w') as f:
+                for _ in range(megabytes):
+                    f.write(b'\0' * (1 << 20))
+        raw = bytearray(Path(path).read_bytes())
+        struct.pack_into('<I', raw, raw.find(b'PK\x01\x02') + 24, 100)  # directory: file_size
+        Path(path).write_bytes(bytes(raw))
+
+    # 1. the in-memory cap must hold even when the zip directory lies about sizes
+
+    def test_zip_read_cap_holds_when_the_directory_understates_the_size(self):
+        path = self.tmp / 'understated.zip'
+        self._zip_with_understated_size(path, 24)
+        src = es.ZipSource(path)
+        with mock.patch.object(es, 'MAX_INMEMORY_BYTES', 1 << 20):
+            tracemalloc.start()
+            try:
+                with self.assertRaises((es.ResourceTooLargeError, zipfile.BadZipFile)):
+                    src.read('bomb.xhtml')
+                peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+        # 24 MB would be inflated before the check if the cap were not enforced while reading
+        self.assertLess(peak, 8 << 20)
+
+    def test_zip_entry_over_the_cap_is_refused_and_one_at_the_cap_is_not(self):
+        path = self.tmp / 'overcap.zip'
+        with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED) as z:
+            z.writestr('big.bin', b'\0' * (2 << 20))
+        with mock.patch.object(es, 'MAX_INMEMORY_BYTES', 1 << 20):
+            with self.assertRaises(es.ResourceTooLargeError):
+                es.ZipSource(path).read('big.bin')
+        with mock.patch.object(es, 'MAX_INMEMORY_BYTES', 2 << 20):
+            self.assertEqual(len(es.ZipSource(path).read('big.bin')), 2 << 20)
+
+    # 2. the well-formedness check must not build an element tree
+
+    def test_wellformedness_check_does_not_build_a_tree(self):
+        doc = (
+            '<html xmlns="http://www.w3.org/1999/xhtml"><body>'
+            + '<a/>' * 1_000_000
+            + '</body></html>'
+        )
+        tracemalloc.start()
+        try:
+            self.assertTrue(es.is_wellformed_xhtml(doc))
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        # a tree of a million elements takes about 100 MB; the 4 MB text and its copy do not
+        self.assertLess(peak, 32 << 20)
+
+    def test_wellformedness_check_still_tells_documents_apart(self):
+        ns = 'xmlns="http://www.w3.org/1999/xhtml"'
+        self.assertTrue(es.is_wellformed_xhtml(f'<html {ns}><body><p>x</p></body></html>'))
+        self.assertFalse(es.is_wellformed_xhtml('<html><body><p>x</p></body></html>'))
+        self.assertFalse(es.is_wellformed_xhtml(f'<html {ns}><body><p>x</body></html>'))
+        self.assertFalse(es.is_wellformed_xhtml(''))
+        self.assertFalse(es.is_wellformed_xhtml('<svg xmlns="http://www.w3.org/2000/svg"/>'))
+        self.assertFalse(
+            es.is_wellformed_xhtml(f'<!DOCTYPE a [<!ENTITY x "y">]><html {ns}>&x;</html>')
+        )
+
+    # 3. file names that are not valid UTF-8 (Latin-1 names from old archives, say)
+
+    def _write_odd_name(self, folder, raw_name, data):
+        if os.name == 'nt':
+            self.skipTest('file names are not raw bytes on Windows')
+        try:
+            with open(os.path.join(os.fsencode(str(folder)), raw_name), 'wb') as f:
+                f.write(data)
+        except (OSError, ValueError):
+            self.skipTest('this file system does not allow file names that are not UTF-8')
+
+    def test_display_text_replaces_what_cannot_be_encoded(self):
+        self.assertEqual(es.display_text('caf\udce9'), 'caf�')
+        self.assertEqual(es.display_text('plain é中'), 'plain é中')
+        self.assertEqual(es.display_text('x\ud800y'), 'x?y')
+
+    def test_pdf_library_survives_a_file_name_that_is_not_utf8(self):
+        folder = self.tmp / 'oddpdfs'
+        folder.mkdir()
+        self._write_odd_name(folder, b'plain.pdf', b'%PDF-1.4\n%%EOF')
+        self._write_odd_name(folder, b'caf\xe9.pdf', b'%PDF-1.4\n%%EOF')
+        library = es.PdfLibrary(folder)
+        srv = Running(quiet_handler(es.PdfHandler, library=library))
+        try:
+            page = srv.get('/')
+            self.assertEqual(page.status, 200)
+            text = page.body.decode()
+            self.assertIn('plain.pdf', text)
+            self.assertIn('caf�.pdf', text)
+            entries = library.scan()
+            self.assertEqual(len(entries), 2)
+            for entry in entries:
+                self.assertEqual(srv.get('/view/' + entry.id).status, 200, entry.name)
+                self.assertEqual(srv.get('/dl/' + entry.id).status, 200, entry.name)
+        finally:
+            srv.close()
+
+    def test_loose_pages_with_a_file_name_that_is_not_utf8_are_listed_and_served(self):
+        folder = self.tmp / 'oddloose'
+        folder.mkdir()
+        page = b'<html><head><title></title></head><body>hello</body></html>'
+        self._write_odd_name(folder, b'a.html', page)
+        self._write_odd_name(folder, b'caf\xe9.html', page)
+        book, _ = load_book(folder)
+        srv = Running(quiet_handler(es.ReaderHandler, book=book, csp=es.build_csp()))
+        try:
+            index = srv.get('/')
+            self.assertEqual(index.status, 200)
+            hrefs = re.findall(r'href="(/book/[^"]+)"', index.body.decode())
+            self.assertIn('/book/caf%E9.html', hrefs)
+            for href in hrefs:
+                resp = srv.get(href)
+                self.assertEqual(resp.status, 200, href)
+                self.assertIn(b'hello', resp.body)
+        finally:
+            srv.close()
+
+    # 4. a page's ETag must tell two books apart (their nav bars differ)
+
+    def test_same_chapter_bytes_in_two_books_get_different_etags(self):
+        shared = (
+            b'<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml">'
+            b'<head><title>Cover</title></head><body><p>Cover</p></body></html>'
+        )
+        books = {}
+        for name, extra in (('a', 1), ('b', 3)):
+            files = main_epub_files()
+            for i in range(extra):
+                files[f'OEBPS/extra{name}{i}.xhtml'] = shared.replace(b'Cover', b'X%d' % i)
+            files['OEBPS/shared.xhtml'] = shared
+            opf = files['OEBPS/content.opf']
+            opf = opf.decode() if isinstance(opf, bytes) else opf
+            items = ''.join(
+                f'<item id="x{i}" href="{n}" media-type="application/xhtml+xml"/>'
+                for i, n in enumerate(
+                    ['shared.xhtml'] + [f'extra{name}{i}.xhtml' for i in range(extra)]
+                )
+            )
+            refs = ''.join(
+                f'<itemref idref="x{i}"/>' for i in range(extra + 1)
+            )
+            opf = opf.replace('</manifest>', items + '</manifest>').replace(
+                '</spine>', refs + '</spine>'
+            )
+            files['OEBPS/content.opf'] = opf
+            book, _ = load_book(write_epub(self.tmp / f'etag_{name}.epub', files))
+            books[name] = Running(
+                quiet_handler(es.ReaderHandler, book=book, csp=es.build_csp())
+            )
+        try:
+            ra = books['a'].get('/book/OEBPS/shared.xhtml')
+            rb = books['b'].get('/book/OEBPS/shared.xhtml')
+            self.assertEqual(ra.status, 200)
+            self.assertEqual(rb.status, 200)
+            self.assertNotEqual(ra.headers['etag'], rb.headers['etag'])
+            # a browser that kept book A's copy must be sent book B's page, not a 304
+            again = books['b'].get(
+                '/book/OEBPS/shared.xhtml', headers={'If-None-Match': ra.headers['etag']}
+            )
+            self.assertEqual(again.status, 200)
+            self.assertNotEqual(ra.body, rb.body)
+            # within one book the ETag is stable, so ordinary revalidation still gives a 304
+            same = books['a'].get(
+                '/book/OEBPS/shared.xhtml', headers={'If-None-Match': ra.headers['etag']}
+            )
+            self.assertEqual(same.status, 304)
+        finally:
+            for srv in books.values():
+                srv.close()
+
+    # 5. a symlink must not lead into a hidden folder
+
+    def test_symlink_to_a_hidden_folder_is_not_served(self):
+        folder = self.tmp / 'hiddenlink'
+        for name, data in main_epub_files().items():
+            target = folder / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+        (folder / '.hidden').mkdir()
+        (folder / '.hidden' / 'x.txt').write_text('HIDDEN-FILE')
+        (folder / '.hidden' / 'y.xhtml').write_text('HIDDEN-PAGE')
+        try:
+            os.symlink(folder / '.hidden', folder / 'visible')
+            os.symlink(folder / '.hidden' / 'x.txt', folder / 'plain.txt')
+        except (OSError, NotImplementedError):
+            self.skipTest('symbolic links are not available here')
+        book, _ = load_book(folder)
+        srv = Running(quiet_handler(es.ReaderHandler, book=book, csp=es.build_csp()))
+        try:
+            for path in ('/book/visible/x.txt', '/book/visible/y.xhtml', '/book/plain.txt'):
+                resp = srv.get(path)
+                self.assertEqual(resp.status, 404, path)
+                self.assertNotIn(b'HIDDEN', resp.body)
+            self.assertEqual(srv.get('/book/OEBPS/c1.xhtml').status, 200)
+        finally:
+            srv.close()
+        names = es.DirSource(folder).list_names()
+        self.assertFalse([n for n in names if n.startswith('visible') or n == 'plain.txt'])
+
+    def test_symlink_to_a_normal_file_inside_the_book_still_works(self):
+        folder = self.tmp / 'goodlink'
+        for name, data in main_epub_files().items():
+            target = folder / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+        try:
+            os.symlink(folder / 'OEBPS' / 'c1.xhtml', folder / 'OEBPS' / 'alias.xhtml')
+        except (OSError, NotImplementedError):
+            self.skipTest('symbolic links are not available here')
+        src = es.DirSource(folder)
+        self.assertTrue(src.exists('OEBPS/alias.xhtml'))
+
+    # 8-11. damaged zip entries, odd digits in names, favicon requests
+
+    def _damaged_book(self, name, damage):
+        """An epub whose entries in `damage` are stored (not deflated) with one content byte
+        flipped, so reading them fails the zip's CRC check."""
+        files = main_epub_files()
+        path = self.tmp / f'{name}.epub'
+        with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED) as z:
+            for entry, data in files.items():
+                kind = zipfile.ZIP_STORED if entry in damage else zipfile.ZIP_DEFLATED
+                z.writestr(zipfile.ZipInfo(entry), data, compress_type=kind)
+        raw = bytearray(path.read_bytes())
+        for entry in damage:
+            data = files[entry]
+            at = raw.find(data)
+            self.assertGreater(at, 0, entry)
+            raw[at + len(data) // 2] ^= 0xFF
+        path.write_bytes(bytes(raw))
+        return path
+
+    def test_a_damaged_mimetype_entry_is_a_warning_not_a_startup_failure(self):
+        path = self._damaged_book('badmime', ['mimetype'])
+        book, err = load_book(path)
+        self.assertIn('damaged', err)
+        self.assertTrue(book.spine)
+
+    def test_a_damaged_encryption_xml_is_a_warning_not_a_startup_failure(self):
+        path = self._damaged_book('badenc', ['META-INF/encryption.xml'])
+        book, err = load_book(path)
+        self.assertIn('encryption.xml could not be read', err)
+        self.assertTrue(book.spine)
+
+    def test_a_damaged_chapter_gets_a_clear_500(self):
+        path = self._damaged_book('badchapter', ['OEBPS/c1.xhtml'])
+        book, _ = load_book(path)
+        srv = Running(quiet_handler(es.ReaderHandler, book=book, csp=None))
+        self.addCleanup(srv.close)
+        r = srv.get('/book/OEBPS/c1.xhtml')
+        self.assertEqual(r.status, 500)
+        self.assertIn(b'damaged inside the EPUB', r.body)
+        self.assertEqual(srv.get('/book/OEBPS/c2.xhtml').status, 200)
+
+    def test_natural_sort_key_survives_superscript_digits(self):
+        names = ['1\u00b23.html', 'p1.html', 'p\u0663.html', 'p10.html']
+        self.assertEqual(len(sorted(names, key=es.natural_sort_key)), 4)
+        self.assertEqual(es.natural_sort_key('p\u0663')[1], 3)  # Arabic-Indic digit still numeric
+
+    def _favicon_checks(self, handler_base, **attrs):
+        handler = type('LoggingHandler', (handler_base,), attrs)
+        srv = Running(handler)
+        self.addCleanup(srv.close)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            icon = srv.get('/favicon.ico')
+            other = srv.get('/nope.png')
+        self.assertEqual((icon.status, icon.body), (204, b''))
+        self.assertEqual(other.status, 404)
+        self.assertNotIn('favicon', err.getvalue())
+        self.assertIn('/nope.png', err.getvalue())
+
+    def test_favicon_request_is_answered_quietly_for_a_book(self):
+        book, _ = load_book(write_epub(self.tmp / 'icon.epub', main_epub_files()))
+        self._favicon_checks(es.ReaderHandler, book=book, csp=None)
+
+    def test_favicon_request_is_answered_quietly_for_pdfs(self):
+        folder = self.tmp / 'iconpdfs'
+        folder.mkdir()
+        (folder / 'a.pdf').write_bytes(b'%PDF-1.4\n%%EOF')
+        self._favicon_checks(es.PdfHandler, library=es.PdfLibrary(folder))
+
+    # 7. a folder of PDFs is a library even when .opf files sit beside them (Calibre)
+
+    OPF_ONLY = (
+        '<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0">'
+        '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>X</dc:title></metadata>'
+        '</package>'
+    )
+
+    def _folder(self, name, files):
+        folder = self.tmp / name
+        for rel, data in files.items():
+            target = folder / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data if isinstance(data, bytes) else data.encode())
+        return folder
+
+    def test_calibre_style_folder_of_pdfs_with_opf_files_is_a_pdf_library(self):
+        pdf = b'%PDF-1.4\n%%EOF'
+        folder = self._folder(
+            'calibre',
+            {
+                'Author/Book (1)/book.pdf': pdf,
+                'Author/Book (1)/metadata.opf': self.OPF_ONLY,
+                'Author/Book (1)/cover.jpg': b'\xff\xd8\xff',
+            },
+        )
+        self.assertEqual(es.detect_mode(folder), 'pdf')
+
+    def test_folder_with_opf_pdf_and_pages_is_still_a_book(self):
+        pdf = b'%PDF-1.4\n%%EOF'
+        folder = self._folder(
+            'book_no_container',
+            {
+                'OEBPS/content.opf': self.OPF_ONLY,
+                'OEBPS/c1.xhtml': '<html xmlns="http://www.w3.org/1999/xhtml"><body>x</body></html>',
+                'handout.pdf': pdf,
+            },
+        )
+        self.assertEqual(es.detect_mode(folder), 'epub')
+
+    def test_pdfs_with_pages_but_no_opf_stay_a_pdf_library(self):
+        pdf = b'%PDF-1.4\n%%EOF'
+        folder = self._folder('pdfs_and_html', {'a.pdf': pdf, 'index.html': '<html></html>'})
+        self.assertEqual(es.detect_mode(folder), 'pdf')
+
+    def test_pages_in_hidden_folders_do_not_make_a_pdf_library_a_book(self):
+        pdf = b'%PDF-1.4\n%%EOF'
+        folder = self._folder(
+            'hidden_pages',
+            {'a.pdf': pdf, 'm.opf': self.OPF_ONLY, '.cache/old.html': '<html></html>'},
+        )
+        self.assertEqual(es.detect_mode(folder), 'pdf')
+
+    # 6. ids that do not exist must not make the server walk the folder every time
+
+    @staticmethod
+    def _pdf_id(rel):
+        return hashlib.sha1(rel.encode('utf-8', 'surrogateescape')).hexdigest()[:12]
+
+    def test_unknown_pdf_ids_trigger_at_most_one_rescan_per_interval(self):
+        folder = self.tmp / 'ratelimit'
+        folder.mkdir()
+        (folder / 'a.pdf').write_bytes(b'%PDF-1.4\n%%EOF')
+        library = es.PdfLibrary(folder)
+        library.scan()
+        with mock.patch.object(library, '_scan_locked', wraps=library._scan_locked) as scans:
+            for _ in range(20):
+                self.assertIsNone(library.find('000000000000'))
+            self.assertEqual(scans.call_count, 0)  # the scan just made is recent enough
+            with mock.patch.object(es, 'PDF_RESCAN_MIN_INTERVAL', 0):
+                self.assertIsNone(library.find('000000000000'))
+                self.assertIsNone(library.find('000000000000'))
+            self.assertEqual(scans.call_count, 2)
+
+    def test_pdf_added_after_the_interval_is_found_by_its_id(self):
+        folder = self.tmp / 'ratelimit2'
+        folder.mkdir()
+        (folder / 'a.pdf').write_bytes(b'%PDF-1.4\n%%EOF')
+        library = es.PdfLibrary(folder)
+        library.scan()
+        (folder / 'new.pdf').write_bytes(b'%PDF-1.4\n%%EOF')
+        new_id = self._pdf_id('new.pdf')
+        self.assertIsNone(library.find(new_id))  # too soon after the last scan
+        with mock.patch.object(es, 'PDF_RESCAN_MIN_INTERVAL', 0):
+            entry = library.find(new_id)
+        self.assertIsNotNone(entry)
+        self.assertEqual(entry.path.name, 'new.pdf')
+        self.assertIsNotNone(library.find(new_id))  # now known, no scan needed
+
+    def test_a_library_that_was_never_scanned_still_finds_ids_at_once(self):
+        folder = self.tmp / 'ratelimit3'
+        folder.mkdir()
+        (folder / 'a.pdf').write_bytes(b'%PDF-1.4\n%%EOF')
+        library = es.PdfLibrary(folder)  # e.g. a bookmarked /view/<id> right after a restart
+        self.assertIsNotNone(library.find(self._pdf_id('a.pdf')))
+
+    def test_a_burst_of_unknown_ids_scans_the_folder_once(self):
+        folder = self.tmp / 'ratelimit4'
+        folder.mkdir()
+        (folder / 'a.pdf').write_bytes(b'%PDF-1.4\n%%EOF')
+        library = es.PdfLibrary(folder)  # never scanned: the first miss may scan, the rest not
+        with mock.patch.object(library, '_scan_locked', wraps=library._scan_locked) as scans:
+            threads = [
+                threading.Thread(target=library.find, args=('000000000000',)) for _ in range(16)
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        self.assertEqual(scans.call_count, 1)
+
+    def test_request_for_a_missing_name_that_is_not_utf8_is_a_404(self):
+        book, _ = load_book(write_epub(self.tmp / 'odd404.epub', main_epub_files()))
+        srv = Running(quiet_handler(es.ReaderHandler, book=book, csp=es.build_csp()))
+        try:
+            for path in ('/book/%FF', '/book/OEBPS/caf%E9.xhtml', '/%FF'):
+                self.assertEqual(srv.get(path).status, 404, path)
+        finally:
+            srv.close()
 
 
 class CommandLineTests(TempDirCase):

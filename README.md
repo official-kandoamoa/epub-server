@@ -138,6 +138,7 @@ This starts a local server and opens your browser to it automatically.
 | `--config FILE` | see below    | Read default settings from this file (see [Settings file](#settings-file-run-it-with-no-arguments)) |
 | `--no-config`  | off           | Ignore any settings file this time                        |
 | `--init-config` |              | Write a commented settings file and exit                  |
+| `--check-config` |             | Say which settings file would be used, and whether it is valid, then exit |
 | `--allow-scripts` | off        | Let JavaScript inside the book run (blocked by default)   |
 | `--allow-remote`  | off        | Let the book load images/styles/etc. from `https://` sites (blocked by default) |
 
@@ -284,7 +285,11 @@ How the path is interpreted:
   are only recognised when you pass them as the path itself).
 - A folder is treated as an extracted epub if it contains
   `META-INF/container.xml`; otherwise, if it contains any PDFs, it's treated as
-  a PDF library.
+  a PDF library. The one exception is a folder that has an `.opf` package file
+  *and* `.html`/`.xhtml` pages as well as PDFs: that looks like a book whose
+  `container.xml` has gone missing, so it is served as a book. (An `.opf` file
+  on its own doesn't count: Calibre keeps a `metadata.opf` beside every book in
+  its library, PDFs included, and such a library is still a PDF library.)
 
 Pages: `/` is the library (or the viewer, when you pointed at one file),
 `/view/<id>` is a viewer, `/pdf/<id>` is the raw PDF shown inline, and

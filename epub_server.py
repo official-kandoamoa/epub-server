@@ -57,6 +57,7 @@ import re
 import stat
 import tempfile
 import threading
+import time
 import traceback
 import unicodedata
 import webbrowser
@@ -123,6 +124,10 @@ CHAPTER_CACHE_BYTES = 32 * 1024 * 1024
 TEXT_DOC_EXTS = ('.xhtml', '.html', '.htm')
 # Bump when the way chapters are processed changes, so browsers drop their cached copies.
 ETAG_SALT = 'e2'
+# A request for a PDF the last scan did not find triggers a rescan (the file may have been added
+# since), but at most this often: walking a big folder for every bad URL would let anyone who can
+# reach the port keep the server busy. The library and viewer pages always rescan.
+PDF_RESCAN_MIN_INTERVAL = 1.0  # seconds
 
 
 def build_csp(allow_scripts=False, allow_remote=False):
@@ -245,14 +250,22 @@ class ZipSource:
         return UnsupportedContentError(name, 'password-protected zip entry')
 
     def read(self, name):
-        """The whole entry as bytes (refuses entries bigger than MAX_INMEMORY_BYTES)."""
+        """The whole entry as bytes (refuses entries bigger than MAX_INMEMORY_BYTES).
+
+        The size recorded in the zip's directory is only a first, cheap check: a hostile
+        file can understate it. ZipFile.read() would still inflate the entry's real size
+        in one go, so the entry is read through a bounded read instead, which can never
+        produce more than the cap (plus one byte, to notice an entry that is over it)."""
         with self._lock:
             info = self._resolve(name)
             _check_size(name, info.file_size)
             try:
-                return self._zf.read(info)
+                with self._zf.open(info) as f:
+                    data = f.read(MAX_INMEMORY_BYTES + 1)
             except (NotImplementedError, RuntimeError) as exc:  # RuntimeError: encrypted
                 raise self._unsupported(name, exc) from exc
+        _check_size(name, len(data))
+        return data
 
     def open(self, name):
         """Open an entry for streaming: (file object, size, validator).
@@ -315,6 +328,10 @@ class DirSource:
                 p = (self._root / candidate).resolve()
                 if self._root != p and self._root not in p.parents:
                     continue  # path escaped the root - never follow it
+                # A symlink can lead into a hidden folder under a name that is not hidden
+                # ("visible" -> ".git"); judge the place the file really is, too.
+                if any(part.startswith('.') for part in p.relative_to(self._root).parts):
+                    continue
                 st = p.stat()
                 if stat.S_ISREG(st.st_mode):
                     return p, st
@@ -428,6 +445,16 @@ def sniff_text(raw):
     return raw.decode('latin-1')
 
 
+def display_text(text):
+    """`text` made safe to put in a page: a file name whose bytes are not valid UTF-8 is read
+    by Python as lone surrogate characters, which cannot be encoded into a response; they are
+    shown as U+FFFD (the replacement character) instead."""
+    try:
+        return text.encode('utf-8', 'surrogateescape').decode('utf-8', 'replace')
+    except UnicodeEncodeError:  # a lone surrogate that did not come from an undecodable byte
+        return text.encode('utf-8', 'replace').decode('utf-8')
+
+
 def resolve_href(href, base_dir):
     href = unquote(href).replace('\\', '/')
     path_part, _, frag = href.partition('#')
@@ -517,7 +544,7 @@ LOOSE_PAGE_EXTENSIONS = ('.html', '.htm', '.xhtml')
 
 def natural_sort_key(name):
     """Sort by name with numbers in order: page2 before page10, case-insensitive."""
-    return [int(t) if t.isdigit() else t for t in re.split(r'(\d+)', name.lower())] + [name]
+    return [int(t) if t.isdecimal() else t for t in re.split(r'(\d+)', name.lower())] + [name]
 
 
 def parse_xml(data):
@@ -615,6 +642,11 @@ class Book:
         self._titles = {}  # chapter path -> title, filled in on demand by title_for()
         # Precompute once: make_nav_bar used to re-canonicalize the whole spine on every chapter.
         self._spine_keys = [self._key(p) for p in self.spine]
+        # What a served page depends on besides its own bytes: the nav bar shows where the
+        # chapter sits in this book's spine. Part of the ETag of every page, so a browser that
+        # kept a page of one book is never told it is still good for a different book.
+        spine_text = '\0'.join(self._spine_keys).encode('utf-8', 'replace')
+        self.page_token = hashlib.sha1(spine_text).hexdigest()[:10]
         try:
             self.toc = self._build_toc()
         except Exception as exc:
@@ -661,6 +693,9 @@ class Book:
             declared = self.source.read('mimetype').strip()
         except (KeyError, FileNotFoundError, UnsupportedContentError, ResourceTooLargeError):
             warn("the book has no 'mimetype' file; strict EPUB readers may refuse it")
+            return
+        except (zipfile.BadZipFile, zlib.error) as exc:
+            warn(f"the book's 'mimetype' file is damaged in the zip ({exc}); skipping that check")
             return
         if declared != b'application/epub+zip':
             warn(
@@ -721,7 +756,7 @@ class Book:
                 'not a valid EPUB'
             )
         warn(f'{self._opf_problem}; listing the {len(pages)} HTML page(s) by name instead')
-        self.title = getattr(self.source, 'label', '') or 'Untitled'
+        self.title = display_text(getattr(self.source, 'label', '')) or 'Untitled'
         self.authors, self.language, self.identifier = [], None, None
         self.manifest, self.spine, self._toc_ref, self._cover_candidate = {}, pages, None, None
 
@@ -808,7 +843,12 @@ class Book:
             raw = self.source.read('META-INF/encryption.xml')
         except (KeyError, FileNotFoundError):
             return {}, {}
-        except (UnsupportedContentError, ResourceTooLargeError) as exc:
+        except (
+            UnsupportedContentError,
+            ResourceTooLargeError,
+            zipfile.BadZipFile,
+            zlib.error,
+        ) as exc:
             # A password-protected or oversized encryption.xml shouldn't kill the whole book;
             # treat it as missing and warn so the user knows DRM detection was skipped.
             warn(
@@ -955,7 +995,7 @@ class Book:
         cached = self._titles.get(path)
         if cached is not None:
             return cached
-        title = posixpath.splitext(posixpath.basename(path))[0]
+        title = display_text(posixpath.splitext(posixpath.basename(path))[0])
         if text is None:
             try:
                 text = sniff_text(self.read_resource(path))
@@ -984,7 +1024,9 @@ class Book:
         return title
 
     def resolve(self, url_path):
-        return posixpath.normpath(unquote(url_path).lstrip('/'))
+        # surrogateescape: a file name that is not valid UTF-8 is linked as %E9 and so on;
+        # read back the same way it is the name the file system knows the file by.
+        return posixpath.normpath(unquote(url_path, errors='surrogateescape').lstrip('/'))
 
 
 NAV_CSS = (
@@ -1015,7 +1057,7 @@ INDEX_CSS = (
 
 
 def make_link(path, fragment=''):
-    url = f'/book/{quote(path)}'
+    url = f'/book/{quote(path, errors="surrogateescape")}'
     return url + ('#' + html.escape(fragment, quote=True) if fragment else '')
 
 
@@ -1264,6 +1306,31 @@ def numeric_entities(text):
     return ''.join(out)
 
 
+class _RootTagProbe:
+    """An XMLParser target that remembers only the first element's tag.
+
+    Checking a chapter for well-formedness needs no element tree. Building one anyway
+    costs roughly 100 bytes per element, so a hostile chapter made of millions of tiny
+    elements (which compresses to almost nothing in the zip) used to need hundreds of
+    megabytes just to be checked."""
+
+    def __init__(self):
+        self.root_tag = None
+
+    def start(self, tag, attrib):
+        if self.root_tag is None:
+            self.root_tag = tag
+
+    def end(self, tag):
+        pass
+
+    def data(self, data):
+        pass
+
+    def close(self):
+        return self.root_tag
+
+
 def is_wellformed_xhtml(text):
     """True if `text` parses as XML *and* its root is an XHTML <html>.
 
@@ -1276,13 +1343,13 @@ def is_wellformed_xhtml(text):
     entities don't cause a false "not well-formed"."""
     if _has_entity_declaration(text):
         return False
-    parser = ET.XMLParser()
+    parser = ET.XMLParser(target=_RootTagProbe())
     try:
         parser.feed(text.encode('utf-8'))
-        root = parser.close()
+        root_tag = parser.close()
     except (ET.ParseError, ValueError):
         return False
-    return root.tag == f'{{{XHTML_NS_URI}}}html'
+    return root_tag == f'{{{XHTML_NS_URI}}}html'
 
 
 def render_chapter(book, epub_path, raw):
@@ -1470,7 +1537,7 @@ class ReaderHandler(BaseHTTPRequestHandler):
             # can't be shown.)
             found = next((c for c in candidates if self.book.exists(c)), None)
             if found is None:
-                self._send(404, b'Not found', 'text/plain; charset=utf-8')
+                self._send_not_found(path)
             else:
                 self._serve_epub_file(found)
 
@@ -1490,13 +1557,22 @@ class ReaderHandler(BaseHTTPRequestHandler):
             self._send(403, DRM_MESSAGE, 'text/plain; charset=utf-8')
             return
         except (KeyError, FileNotFoundError):
-            self._send(404, f'Not found in EPUB: {epub_path}'.encode(), 'text/plain; charset=utf-8')
+            message = display_text(f'Not found in EPUB: {epub_path}')
+            self._send(404, message.encode(), 'text/plain; charset=utf-8')
             return
         except ResourceTooLargeError as exc:
-            self._send(413, f'Too large to show: {exc}'.encode(), 'text/plain; charset=utf-8')
+            self._send(
+                413, display_text(f'Too large to show: {exc}').encode(), 'text/plain; charset=utf-8'
+            )
             return
         except UnsupportedContentError as exc:
-            self._send(415, f'Cannot be shown: {exc}'.encode(), 'text/plain; charset=utf-8')
+            self._send(
+                415, display_text(f'Cannot be shown: {exc}').encode(), 'text/plain; charset=utf-8'
+            )
+            return
+        except (zipfile.BadZipFile, zlib.error) as exc:
+            message = display_text(f'This file is damaged inside the EPUB: {epub_path} ({exc})')
+            self._send(500, message.encode(), 'text/plain; charset=utf-8')
             return
         if buffered:
             self._send_buffered(epub_path, lower, is_text, fetched)
@@ -1505,7 +1581,11 @@ class ReaderHandler(BaseHTTPRequestHandler):
 
     def _send_buffered(self, epub_path, lower, is_text, raw):
         digest = hashlib.sha1(raw).hexdigest()[:20]
-        etag = f'"{ETAG_SALT}-{digest}"'
+        # A page carries this book's nav bar, so its ETag must tell books apart. A stylesheet
+        # or font is the same bytes whichever book it is in, and keeps the plain form.
+        is_page = lower.endswith(TEXT_DOC_EXTS)
+        token = f'{self.book.page_token}-' if is_page else ''
+        etag = f'"{ETAG_SALT}-{token}{digest}"'
         if self._not_modified(etag):
             self._send_not_modified(etag)
             return
@@ -1574,6 +1654,16 @@ class ReaderHandler(BaseHTTPRequestHandler):
         self.send_response(304)
         self._send_common_headers(etag)
         self.end_headers()
+
+    def _send_not_found(self, path):
+        """404, except for /favicon.ico: browsers ask for it unprompted, and a logged 404
+        for something nobody wrote would bury the real failures. Answer 'no icon' quietly."""
+        if path == '/favicon.ico':
+            self.send_response(204)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+        else:
+            self._send(404, b'Not found', 'text/plain; charset=utf-8')
 
     def _send(self, status, body, ctype, etag=None, extra_headers=None):
         self.send_response(status)
@@ -1984,6 +2074,7 @@ class PdfLibrary:
         self.single = self.root.is_file()
         self._by_id = {}
         self._scan_lock = threading.Lock()
+        self._last_scan = None  # time.monotonic() when the last scan finished
 
     def is_inside(self, path):
         """Whether `path`, with symlinks followed, still lies within the served folder."""
@@ -1996,41 +2087,61 @@ class PdfLibrary:
         return real == self.root or self.root in real.parents
 
     def find(self, entry_id):
-        """The entry with this id: from the last scan, else (a PDF added since) a fresh one."""
+        """The entry with this id: from the last scan, else (a PDF added since) a fresh one.
+
+        A miss rescans only if the last scan is older than PDF_RESCAN_MIN_INTERVAL, and the
+        check is made under the lock, so a burst of requests for ids that do not exist
+        costs one scan, not one each."""
         entry = self._by_id.get(entry_id)
         if entry is not None:
             return entry
-        # scan() holds the lock; concurrent misses share one rescan.
-        self.scan()
-        return self._by_id.get(entry_id)
+        with self._scan_lock:
+            entry = self._by_id.get(entry_id)  # another request may have just rescanned
+            if entry is not None:
+                return entry
+            recent = (
+                self._last_scan is not None
+                and time.monotonic() - self._last_scan < PDF_RESCAN_MIN_INTERVAL
+            )
+            if not recent:
+                self._scan_locked()
+            return self._by_id.get(entry_id)
 
     def scan(self):
         with self._scan_lock:
-            if self.single:
-                found, base = [self.root], self.root.parent
-            else:
-                found, base = [], self.root
-                for dirpath, dirnames, filenames in os.walk(self.root):
-                    dirnames[:] = sorted(d for d in dirnames if not d.startswith('.'))
-                    found.extend(
-                        Path(dirpath, f)
-                        for f in sorted(filenames)
-                        if f.lower().endswith('.pdf') and not f.startswith('.')
-                    )
-                found.sort(key=lambda p: str(p.relative_to(base)).lower())
-            entries = []
-            for p in found:
-                try:
-                    st = p.stat()
-                except OSError:
-                    continue
-                if not stat.S_ISREG(st.st_mode) or not self.is_inside(p):
-                    continue
-                rel = p.relative_to(base).as_posix()
-                entry_id = hashlib.sha1(rel.encode('utf-8', 'surrogateescape')).hexdigest()[:12]
-                entries.append(PdfEntry(entry_id, p, rel, p.stem, st.st_size))
-            self._by_id = {e.id: e for e in entries}
-            return entries
+            return self._scan_locked()
+
+    def _scan_locked(self):
+        """Scan the folder; the caller holds _scan_lock."""
+        if self.single:
+            found, base = [self.root], self.root.parent
+        else:
+            found, base = [], self.root
+            for dirpath, dirnames, filenames in os.walk(self.root):
+                dirnames[:] = sorted(d for d in dirnames if not d.startswith('.'))
+                found.extend(
+                    Path(dirpath, f)
+                    for f in sorted(filenames)
+                    if f.lower().endswith('.pdf') and not f.startswith('.')
+                )
+            found.sort(key=lambda p: str(p.relative_to(base)).lower())
+        entries = []
+        for p in found:
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode) or not self.is_inside(p):
+                continue
+            rel = p.relative_to(base).as_posix()
+            entry_id = hashlib.sha1(rel.encode('utf-8', 'surrogateescape')).hexdigest()[:12]
+            # `rel` stays as is for the id; what is shown is made safe for a page.
+            entries.append(
+                PdfEntry(entry_id, p, display_text(rel), display_text(p.stem), st.st_size)
+            )
+        self._by_id = {e.id: e for e in entries}
+        self._last_scan = time.monotonic()
+        return entries
 
 
 def human_size(n):
@@ -2179,7 +2290,7 @@ class PdfHandler(ReaderHandler):
         m = PDF_URL_RE.fullmatch(path)
         entry = self.library.find(m.group(2)) if m else None
         if entry is None:
-            self._send(404, b'Not found', 'text/plain; charset=utf-8')
+            self._send_not_found(path)
         elif m.group(1) == 'view':
             show_back = not self.library.single
             self._send_entry_page(
@@ -2237,15 +2348,29 @@ def foreign_format(path):
     return None
 
 
+def _folder_has_pages(path):
+    """Whether the folder holds a .html/.htm/.xhtml page (outside hidden folders)."""
+    for _dirpath, dirnames, filenames in os.walk(path):
+        dirnames[:] = [d for d in dirnames if not d.startswith('.')]
+        if any(f.lower().endswith(TEXT_DOC_EXTS) and not f.startswith('.') for f in filenames):
+            return True
+    return False
+
+
 def detect_mode(path):
-    """'pdf' for a PDF file or a folder of PDFs, otherwise 'epub'."""
+    """'pdf' for a PDF file or a folder of PDFs, otherwise 'epub'.
+
+    A folder with META-INF/container.xml is an extracted book. Without one, a folder that
+    holds PDFs is a PDF library - unless it also has an .opf package file *and* web pages,
+    which looks like a book whose container.xml has gone missing. An .opf alone does not
+    decide it: Calibre keeps a metadata.opf beside every book in its library, PDFs included."""
     if path.is_file():
         return 'pdf' if is_pdf_file(path) else 'epub'
     if (
         path.is_dir()
         and not (path / 'META-INF' / 'container.xml').is_file()
-        and not DirSource(path).find_opf_names()
         and PdfLibrary(path).scan()
+        and not (DirSource(path).find_opf_names() and _folder_has_pages(path))
     ):
         return 'pdf'
     return 'epub'
