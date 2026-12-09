@@ -57,6 +57,7 @@ import re
 import stat
 import tempfile
 import threading
+import time
 import traceback
 import unicodedata
 import webbrowser
@@ -123,6 +124,10 @@ CHAPTER_CACHE_BYTES = 32 * 1024 * 1024
 TEXT_DOC_EXTS = ('.xhtml', '.html', '.htm')
 # Bump when the way chapters are processed changes, so browsers drop their cached copies.
 ETAG_SALT = 'e2'
+# A request for a PDF the last scan did not find triggers a rescan (the file may have been added
+# since), but at most this often: walking a big folder for every bad URL would let anyone who can
+# reach the port keep the server busy. The library and viewer pages always rescan.
+PDF_RESCAN_MIN_INTERVAL = 1.0  # seconds
 
 
 def build_csp(allow_scripts=False, allow_remote=False):
@@ -2047,6 +2052,7 @@ class PdfLibrary:
         self.single = self.root.is_file()
         self._by_id = {}
         self._scan_lock = threading.Lock()
+        self._last_scan = None  # time.monotonic() when the last scan finished
 
     def is_inside(self, path):
         """Whether `path`, with symlinks followed, still lies within the served folder."""
@@ -2059,44 +2065,61 @@ class PdfLibrary:
         return real == self.root or self.root in real.parents
 
     def find(self, entry_id):
-        """The entry with this id: from the last scan, else (a PDF added since) a fresh one."""
+        """The entry with this id: from the last scan, else (a PDF added since) a fresh one.
+
+        A miss rescans only if the last scan is older than PDF_RESCAN_MIN_INTERVAL, and the
+        check is made under the lock, so a burst of requests for ids that do not exist
+        costs one scan, not one each."""
         entry = self._by_id.get(entry_id)
         if entry is not None:
             return entry
-        # scan() holds the lock; concurrent misses share one rescan.
-        self.scan()
-        return self._by_id.get(entry_id)
+        with self._scan_lock:
+            entry = self._by_id.get(entry_id)  # another request may have just rescanned
+            if entry is not None:
+                return entry
+            recent = (
+                self._last_scan is not None
+                and time.monotonic() - self._last_scan < PDF_RESCAN_MIN_INTERVAL
+            )
+            if not recent:
+                self._scan_locked()
+            return self._by_id.get(entry_id)
 
     def scan(self):
         with self._scan_lock:
-            if self.single:
-                found, base = [self.root], self.root.parent
-            else:
-                found, base = [], self.root
-                for dirpath, dirnames, filenames in os.walk(self.root):
-                    dirnames[:] = sorted(d for d in dirnames if not d.startswith('.'))
-                    found.extend(
-                        Path(dirpath, f)
-                        for f in sorted(filenames)
-                        if f.lower().endswith('.pdf') and not f.startswith('.')
-                    )
-                found.sort(key=lambda p: str(p.relative_to(base)).lower())
-            entries = []
-            for p in found:
-                try:
-                    st = p.stat()
-                except OSError:
-                    continue
-                if not stat.S_ISREG(st.st_mode) or not self.is_inside(p):
-                    continue
-                rel = p.relative_to(base).as_posix()
-                entry_id = hashlib.sha1(rel.encode('utf-8', 'surrogateescape')).hexdigest()[:12]
-                # `rel` stays as is for the id; what is shown is made safe for a page.
-                entries.append(
-                    PdfEntry(entry_id, p, display_text(rel), display_text(p.stem), st.st_size)
+            return self._scan_locked()
+
+    def _scan_locked(self):
+        """Scan the folder; the caller holds _scan_lock."""
+        if self.single:
+            found, base = [self.root], self.root.parent
+        else:
+            found, base = [], self.root
+            for dirpath, dirnames, filenames in os.walk(self.root):
+                dirnames[:] = sorted(d for d in dirnames if not d.startswith('.'))
+                found.extend(
+                    Path(dirpath, f)
+                    for f in sorted(filenames)
+                    if f.lower().endswith('.pdf') and not f.startswith('.')
                 )
-            self._by_id = {e.id: e for e in entries}
-            return entries
+            found.sort(key=lambda p: str(p.relative_to(base)).lower())
+        entries = []
+        for p in found:
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode) or not self.is_inside(p):
+                continue
+            rel = p.relative_to(base).as_posix()
+            entry_id = hashlib.sha1(rel.encode('utf-8', 'surrogateescape')).hexdigest()[:12]
+            # `rel` stays as is for the id; what is shown is made safe for a page.
+            entries.append(
+                PdfEntry(entry_id, p, display_text(rel), display_text(p.stem), st.st_size)
+            )
+        self._by_id = {e.id: e for e in entries}
+        self._last_scan = time.monotonic()
+        return entries
 
 
 def human_size(n):

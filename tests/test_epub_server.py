@@ -2880,6 +2880,64 @@ class ReviewFindingsTests(TempDirCase):
         src = es.DirSource(folder)
         self.assertTrue(src.exists('OEBPS/alias.xhtml'))
 
+    # 6. ids that do not exist must not make the server walk the folder every time
+
+    @staticmethod
+    def _pdf_id(rel):
+        return hashlib.sha1(rel.encode('utf-8', 'surrogateescape')).hexdigest()[:12]
+
+    def test_unknown_pdf_ids_trigger_at_most_one_rescan_per_interval(self):
+        folder = self.tmp / 'ratelimit'
+        folder.mkdir()
+        (folder / 'a.pdf').write_bytes(b'%PDF-1.4\n%%EOF')
+        library = es.PdfLibrary(folder)
+        library.scan()
+        with mock.patch.object(library, '_scan_locked', wraps=library._scan_locked) as scans:
+            for _ in range(20):
+                self.assertIsNone(library.find('000000000000'))
+            self.assertEqual(scans.call_count, 0)  # the scan just made is recent enough
+            with mock.patch.object(es, 'PDF_RESCAN_MIN_INTERVAL', 0):
+                self.assertIsNone(library.find('000000000000'))
+                self.assertIsNone(library.find('000000000000'))
+            self.assertEqual(scans.call_count, 2)
+
+    def test_pdf_added_after_the_interval_is_found_by_its_id(self):
+        folder = self.tmp / 'ratelimit2'
+        folder.mkdir()
+        (folder / 'a.pdf').write_bytes(b'%PDF-1.4\n%%EOF')
+        library = es.PdfLibrary(folder)
+        library.scan()
+        (folder / 'new.pdf').write_bytes(b'%PDF-1.4\n%%EOF')
+        new_id = self._pdf_id('new.pdf')
+        self.assertIsNone(library.find(new_id))  # too soon after the last scan
+        with mock.patch.object(es, 'PDF_RESCAN_MIN_INTERVAL', 0):
+            entry = library.find(new_id)
+        self.assertIsNotNone(entry)
+        self.assertEqual(entry.path.name, 'new.pdf')
+        self.assertIsNotNone(library.find(new_id))  # now known, no scan needed
+
+    def test_a_library_that_was_never_scanned_still_finds_ids_at_once(self):
+        folder = self.tmp / 'ratelimit3'
+        folder.mkdir()
+        (folder / 'a.pdf').write_bytes(b'%PDF-1.4\n%%EOF')
+        library = es.PdfLibrary(folder)  # e.g. a bookmarked /view/<id> right after a restart
+        self.assertIsNotNone(library.find(self._pdf_id('a.pdf')))
+
+    def test_a_burst_of_unknown_ids_scans_the_folder_once(self):
+        folder = self.tmp / 'ratelimit4'
+        folder.mkdir()
+        (folder / 'a.pdf').write_bytes(b'%PDF-1.4\n%%EOF')
+        library = es.PdfLibrary(folder)  # never scanned: the first miss may scan, the rest not
+        with mock.patch.object(library, '_scan_locked', wraps=library._scan_locked) as scans:
+            threads = [
+                threading.Thread(target=library.find, args=('000000000000',)) for _ in range(16)
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        self.assertEqual(scans.call_count, 1)
+
     def test_request_for_a_missing_name_that_is_not_utf8_is_a_404(self):
         book, _ = load_book(write_epub(self.tmp / 'odd404.epub', main_epub_files()))
         srv = Running(quiet_handler(es.ReaderHandler, book=book, csp=es.build_csp()))
