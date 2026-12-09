@@ -138,6 +138,7 @@ This starts a local server and opens your browser to it automatically.
 | `--config FILE` | see below    | Read default settings from this file (see [Settings file](#settings-file-run-it-with-no-arguments)) |
 | `--no-config`  | off           | Ignore any settings file this time                        |
 | `--init-config` |              | Write a commented settings file and exit                  |
+| `--check-config` |             | Say which settings file would be used, and whether it is valid, then exit |
 | `--allow-scripts` | off        | Let JavaScript inside the book run (blocked by default)   |
 | `--allow-remote`  | off        | Let the book load images/styles/etc. from `https://` sites (blocked by default) |
 

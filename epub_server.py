@@ -544,7 +544,7 @@ LOOSE_PAGE_EXTENSIONS = ('.html', '.htm', '.xhtml')
 
 def natural_sort_key(name):
     """Sort by name with numbers in order: page2 before page10, case-insensitive."""
-    return [int(t) if t.isdigit() else t for t in re.split(r'(\d+)', name.lower())] + [name]
+    return [int(t) if t.isdecimal() else t for t in re.split(r'(\d+)', name.lower())] + [name]
 
 
 def parse_xml(data):
@@ -694,6 +694,9 @@ class Book:
         except (KeyError, FileNotFoundError, UnsupportedContentError, ResourceTooLargeError):
             warn("the book has no 'mimetype' file; strict EPUB readers may refuse it")
             return
+        except (zipfile.BadZipFile, zlib.error) as exc:
+            warn(f"the book's 'mimetype' file is damaged in the zip ({exc}); skipping that check")
+            return
         if declared != b'application/epub+zip':
             warn(
                 "the book's 'mimetype' file does not say application/epub+zip; strict readers may refuse it"
@@ -840,7 +843,12 @@ class Book:
             raw = self.source.read('META-INF/encryption.xml')
         except (KeyError, FileNotFoundError):
             return {}, {}
-        except (UnsupportedContentError, ResourceTooLargeError) as exc:
+        except (
+            UnsupportedContentError,
+            ResourceTooLargeError,
+            zipfile.BadZipFile,
+            zlib.error,
+        ) as exc:
             # A password-protected or oversized encryption.xml shouldn't kill the whole book;
             # treat it as missing and warn so the user knows DRM detection was skipped.
             warn(
@@ -1529,7 +1537,7 @@ class ReaderHandler(BaseHTTPRequestHandler):
             # can't be shown.)
             found = next((c for c in candidates if self.book.exists(c)), None)
             if found is None:
-                self._send(404, b'Not found', 'text/plain; charset=utf-8')
+                self._send_not_found(path)
             else:
                 self._serve_epub_file(found)
 
@@ -1561,6 +1569,10 @@ class ReaderHandler(BaseHTTPRequestHandler):
             self._send(
                 415, display_text(f'Cannot be shown: {exc}').encode(), 'text/plain; charset=utf-8'
             )
+            return
+        except (zipfile.BadZipFile, zlib.error) as exc:
+            message = display_text(f'This file is damaged inside the EPUB: {epub_path} ({exc})')
+            self._send(500, message.encode(), 'text/plain; charset=utf-8')
             return
         if buffered:
             self._send_buffered(epub_path, lower, is_text, fetched)
@@ -1642,6 +1654,16 @@ class ReaderHandler(BaseHTTPRequestHandler):
         self.send_response(304)
         self._send_common_headers(etag)
         self.end_headers()
+
+    def _send_not_found(self, path):
+        """404, except for /favicon.ico: browsers ask for it unprompted, and a logged 404
+        for something nobody wrote would bury the real failures. Answer 'no icon' quietly."""
+        if path == '/favicon.ico':
+            self.send_response(204)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+        else:
+            self._send(404, b'Not found', 'text/plain; charset=utf-8')
 
     def _send(self, status, body, ctype, etag=None, extra_headers=None):
         self.send_response(status)
@@ -2268,7 +2290,7 @@ class PdfHandler(ReaderHandler):
         m = PDF_URL_RE.fullmatch(path)
         entry = self.library.find(m.group(2)) if m else None
         if entry is None:
-            self._send(404, b'Not found', 'text/plain; charset=utf-8')
+            self._send_not_found(path)
         elif m.group(1) == 'view':
             show_back = not self.library.single
             self._send_entry_page(

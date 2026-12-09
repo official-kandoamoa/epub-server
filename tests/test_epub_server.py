@@ -2881,6 +2881,76 @@ class ReviewFindingsTests(TempDirCase):
         src = es.DirSource(folder)
         self.assertTrue(src.exists('OEBPS/alias.xhtml'))
 
+    # 8-11. damaged zip entries, odd digits in names, favicon requests
+
+    def _damaged_book(self, name, damage):
+        """An epub whose entries in `damage` are stored (not deflated) with one content byte
+        flipped, so reading them fails the zip's CRC check."""
+        files = main_epub_files()
+        path = self.tmp / f'{name}.epub'
+        with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED) as z:
+            for entry, data in files.items():
+                kind = zipfile.ZIP_STORED if entry in damage else zipfile.ZIP_DEFLATED
+                z.writestr(zipfile.ZipInfo(entry), data, compress_type=kind)
+        raw = bytearray(path.read_bytes())
+        for entry in damage:
+            data = files[entry]
+            at = raw.find(data)
+            self.assertGreater(at, 0, entry)
+            raw[at + len(data) // 2] ^= 0xFF
+        path.write_bytes(bytes(raw))
+        return path
+
+    def test_a_damaged_mimetype_entry_is_a_warning_not_a_startup_failure(self):
+        path = self._damaged_book('badmime', ['mimetype'])
+        book, err = load_book(path)
+        self.assertIn('damaged', err)
+        self.assertTrue(book.spine)
+
+    def test_a_damaged_encryption_xml_is_a_warning_not_a_startup_failure(self):
+        path = self._damaged_book('badenc', ['META-INF/encryption.xml'])
+        book, err = load_book(path)
+        self.assertIn('encryption.xml could not be read', err)
+        self.assertTrue(book.spine)
+
+    def test_a_damaged_chapter_gets_a_clear_500(self):
+        path = self._damaged_book('badchapter', ['OEBPS/c1.xhtml'])
+        book, _ = load_book(path)
+        srv = Running(quiet_handler(es.ReaderHandler, book=book, csp=None))
+        self.addCleanup(srv.close)
+        r = srv.get('/book/OEBPS/c1.xhtml')
+        self.assertEqual(r.status, 500)
+        self.assertIn(b'damaged inside the EPUB', r.body)
+        self.assertEqual(srv.get('/book/OEBPS/c2.xhtml').status, 200)
+
+    def test_natural_sort_key_survives_superscript_digits(self):
+        names = ['1\u00b23.html', 'p1.html', 'p\u0663.html', 'p10.html']
+        self.assertEqual(len(sorted(names, key=es.natural_sort_key)), 4)
+        self.assertEqual(es.natural_sort_key('p\u0663')[1], 3)  # Arabic-Indic digit still numeric
+
+    def _favicon_checks(self, handler_base, **attrs):
+        handler = type('LoggingHandler', (handler_base,), attrs)
+        srv = Running(handler)
+        self.addCleanup(srv.close)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            icon = srv.get('/favicon.ico')
+            other = srv.get('/nope.png')
+        self.assertEqual((icon.status, icon.body), (204, b''))
+        self.assertEqual(other.status, 404)
+        self.assertNotIn('favicon', err.getvalue())
+        self.assertIn('/nope.png', err.getvalue())
+
+    def test_favicon_request_is_answered_quietly_for_a_book(self):
+        book, _ = load_book(write_epub(self.tmp / 'icon.epub', main_epub_files()))
+        self._favicon_checks(es.ReaderHandler, book=book, csp=None)
+
+    def test_favicon_request_is_answered_quietly_for_pdfs(self):
+        folder = self.tmp / 'iconpdfs'
+        folder.mkdir()
+        (folder / 'a.pdf').write_bytes(b'%PDF-1.4\n%%EOF')
+        self._favicon_checks(es.PdfHandler, library=es.PdfLibrary(folder))
+
     # 7. a folder of PDFs is a library even when .opf files sit beside them (Calibre)
 
     OPF_ONLY = (
